@@ -1,7 +1,6 @@
 /*
    Copyright (c) 2018, Adrian Rossiter
    Modified 2026
-
    Antiprism - http://www.antiprism.com
 
    Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,19 +28,21 @@
 #include "timer.h"
 #include "utils.h"
 
-#include <errno.h>
-#include <locale.h>
+#include <cctype>
+#include <cerrno>
+#include <clocale>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <pthread.h>
-#include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <math.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,7 @@ using std::vector;
 const string VERSION = "0.05";
 const string PROG_NAME = "mpd_oled";
 const int SPECT_WIDTH = 64;
+const double IDLE_SLEEP_SEC = 60.0;
 
 struct CavaContext {
   pid_t pid = -1;
@@ -62,37 +64,37 @@ struct CavaContext {
 // --- Global Variables ---
 ArduiPi_OLED display;
 CavaContext g_cava;
-ArduiPi_OLED* g_display_ptr = nullptr;
+ArduiPi_OLED *g_display_ptr = nullptr;
 
 namespace {
-pthread_mutex_t disp_info_lock;
-}
+pthread_mutex_t disp_info_lock = PTHREAD_MUTEX_INITIALIZER;
+volatile sig_atomic_t g_running = 1;
+volatile sig_atomic_t g_service_stopping = 0; // Set to 1 ONLY on SIGTERM/SIGINT/SIGHUP
+} // namespace
 
 // Systematically tear down running CAVA instances and clean filesystem allocations
 void stop_cava(CavaContext &ctx)
 {
   if (ctx.pid > 0) {
-    // 1. Send SIGTERM first for graceful cleanup
     kill(ctx.pid, SIGTERM);
 
-    // 2. Poll for up to 100ms to see if it closes gracefully
-    int status;
+    int status = 0;
     int retry = 10;
     pid_t res = 0;
+
     while (retry > 0) {
       res = waitpid(ctx.pid, &status, WNOHANG);
-      if (res > 0) {
-        break; // Child exited cleanly
-      }
+      if (res > 0)
+        break;
       usleep(10000); // Wait 10ms
       retry--;
     }
 
-    // 3. Force kill if CAVA ignores SIGTERM or gets stuck in audio callbacks
     if (res <= 0) {
       kill(ctx.pid, SIGKILL);
-      waitpid(ctx.pid, &status, 0); // Clean up the zombie process entry
+      waitpid(ctx.pid, &status, 0);
     }
+
     ctx.pid = -1;
   }
 
@@ -101,13 +103,20 @@ void stop_cava(CavaContext &ctx)
     ctx.fifo_file = nullptr;
   }
 
-  ctx.fifo_path = "";
-  ctx.config_path = "";
+  if (!ctx.fifo_path.empty()) {
+    unlink(ctx.fifo_path.c_str());
+    ctx.fifo_path.clear();
+  }
+
+  if (!ctx.config_path.empty()) {
+    unlink(ctx.config_path.c_str());
+    ctx.config_path.clear();
+  }
 }
 
-void draw_logo(ArduiPi_OLED &display)
+void draw_logo(ArduiPi_OLED &oled_disp)
 {
-  uint8_t bitmap[] = {
+  static const uint8_t bitmap[] = {
     0x7F, 0xFF, 0xF0, 0xFF, 0xFE, 0xFF, 0xFF, 0xF0, 0x3F, 0xFF, 0xFF, 0xFF, 0xF0, 0x1F, 0xFF, 0xFF,
     0xFF, 0xF0, 0x0F, 0xFF, 0xFF, 0xFF, 0xF0, 0x07, 0xFF, 0xFF, 0xFF, 0xF0, 0x03, 0xFF, 0xFF, 0xFF,
     0xF0, 0x83, 0xFF, 0xFF, 0xFF, 0xF0, 0xC1, 0xFF, 0xFF, 0xFF, 0xF0, 0xE1, 0xFF, 0xFF, 0xFF, 0xF0,
@@ -124,7 +133,7 @@ void draw_logo(ArduiPi_OLED &display)
   };
   const int H = 40;
   const int W = 40;
-  display.drawBitmap( (128 - W) / 2, (64 - H) / 2, bitmap, W, H, WHITE);
+  oled_disp.drawBitmap((128 - W) / 2, (64 - H) / 2, bitmap, W, H, WHITE);
 }
 
 void cleanup(void)
@@ -134,16 +143,24 @@ void cleanup(void)
   if (g_display_ptr != nullptr) {
     g_display_ptr->invertDisplay(false);
     g_display_ptr->clearDisplay();
-    draw_logo(*g_display_ptr);
+
+    // Draw the logo ONLY when stopping the service via signal (systemctl stop)
+    if (g_service_stopping) {
+      draw_logo(*g_display_ptr);
+    }
+
     g_display_ptr->display();
     g_display_ptr->close();
+    g_display_ptr = nullptr;
   }
 }
 
-void signal_handler(int /*sig*/)
+void signal_handler(int sig)
 {
-  cleanup();
-  _exit(0);
+  if (sig == SIGTERM || sig == SIGINT || sig == SIGHUP) {
+    g_service_stopping = 1;
+  }
+  g_running = 0;
 }
 
 void init_signals(void)
@@ -154,16 +171,13 @@ void init_signals(void)
   sigemptyset(&new_action.sa_mask);
   new_action.sa_flags = 0;
 
-  struct sigaction old_action;
-  sigaction(SIGINT, NULL, &old_action);
-  if (old_action.sa_handler != SIG_IGN)
-    sigaction(SIGINT, &new_action, NULL);
-  sigaction(SIGHUP, NULL, &old_action);
-  if (old_action.sa_handler != SIG_IGN)
-    sigaction(SIGHUP, &new_action, NULL);
-  sigaction(SIGTERM, NULL, &old_action);
-  if (old_action.sa_handler != SIG_IGN)
-    sigaction(SIGTERM, &new_action, NULL);
+  const int signals[] = {SIGINT, SIGHUP, SIGTERM};
+  for (int sig : signals) {
+    struct sigaction old_action;
+    sigaction(sig, nullptr, &old_action);
+    if (old_action.sa_handler != SIG_IGN)
+      sigaction(sig, &new_action, nullptr);
+  }
 }
 
 class OledOpts : public ProgramOpts {
@@ -181,19 +195,13 @@ public:
   unsigned char i2c_addr = 0;
   int i2c_bus = 1;
   double invert = 0;
-  bool logo = false;
   int oled = 6;
   vector<double> scroll;
   char pause_screen = 'p';
   int reset_gpio = 25;
   bool rotate180 = false;
+  bool logo = false;
   bool sleep = false;
-  // true  ("spectrum only", default): only the spectrum bars are ever drawn.
-  //       No clock, no track title/artist, no connection icon, no volume
-  //       slider, no bitrate -- nothing but the bars, full screen.
-  // false (set via -X, "display all data"): the richer combined view is
-  //       drawn instead (clock when stopped/paused, spectrum + track info
-  //       when playing).
   bool spectrum = true;
   int spi_dc_gpio = OLED_SPI_DC;
   int spi_cs = OLED_SPI_CS0;
@@ -219,7 +227,9 @@ void OledOpts::usage()
       oled_type += buf;
     }
   }
-  oled_type.pop_back();
+  if (!oled_type.empty())
+    oled_type.pop_back();
+
   fprintf(stdout, R"(
 Usage: mpd_oled [options] [input_file]
 
@@ -238,7 +248,7 @@ Options
                  e.g. fifo,/tmp/my_fifo, alsa,hw:5,0, pulse
   -D <gpio>  SPI DC GPIO number           (default: 24)
   -d         use USA format MM-DD-YYYY    (default: DD-MM-YYYY)
-  -f <hz>    framerate (Hz)               (default: 15)
+  -f <hz>    framerate (Hz)               (default: 25)
   -g <sz>    gap between bars (pixel)     (default: 1)
   -h --help  this info
   -I <val>   invert black/white:          (default: n)
@@ -246,6 +256,7 @@ Options
                  i - invert
                  h - switch between n and i with this period (hour),
                      which may help avoid screen burn
+  -l         draw logo and exit
   -o <type>  OLED type:                   (default: 6)
 %s
   -P <val>   pause screen type:           (default: p)
@@ -262,8 +273,7 @@ Options
                  rate_title,delay_title,rate_artist,delay_artist
   -v         version
   -X         display all data              (default: spectrum only)
-  -x         display rAudio logo
-  -z         clear display
+  -z         clear display and exit
 
 Example :
 %s -o 6 - use a %s OLED
@@ -282,18 +292,21 @@ void OledOpts::process_command_line(int argc, char **argv)
 
   handle_long_opts(argc, argv);
 
-  while ((c = getopt(argc, argv, ":ha:B:b:C:c:D:df:g:I:o:P:Rr:S:s:vXxz")) != -1)
-  {
+  while ((c = getopt(argc, argv, ":ha:B:b:C:c:D:df:g:I:klo:P:Rr:S:s:vXxz")) != -1) {
     if (common_opts(c, optopt))
       continue;
 
-    switch (c)
-    {
+    switch (c) {
     case 'a':
-      if (strlen(optarg) != 2 || strspn(optarg, "01234567890aAbBcCdDeEfF") != 2)
+      if (strlen(optarg) != 2 || strspn(optarg, "0123456789aAbBcCdDeEfF") != 2)
         error("I2C address should be two hexadecimal digits", c);
+      i2c_addr = (unsigned char)strtol(optarg, nullptr, 16);
+      break;
 
-      i2c_addr = (unsigned char)strtol(optarg, NULL, 16);
+    case 'B':
+      print_status_or_exit(read_int(optarg, &i2c_bus), c);
+      if (i2c_bus < 0)
+        error("I2C bus number cannot be negative", c);
       break;
 
     case 'b':
@@ -314,29 +327,25 @@ void OledOpts::process_command_line(int argc, char **argv)
         cava_method = "fifo";
         if (optarg[method_len] == '\0')
           error("cava input method is fifo, but no FIFO path was specified", c);
-      }
-      else if (strncmp(optarg, "alsa,", method_len) == 0) {
+      } else if (strncmp(optarg, "alsa,", method_len) == 0) {
         cava_method = "alsa";
         if (optarg[method_len] == '\0')
-          error("cava input method is alsa, but no ALSA stream was specified",
-                c);
-      }
-      else if (strncmp(optarg, "pulse", method_len) == 0) {
+          error("cava input method is alsa, but no ALSA stream was specified", c);
+      } else if (strncmp(optarg, "pulse", method_len) == 0) {
         cava_method = "pulse";
         if (optarg[method_len] != '\0')
           error("cava input method is pulse, but is followed by extra text", c);
-      }
-      else
+      } else {
         error("cava input specifier is not in form 'fifo,fifo_path', "
               "'alsa,alsa_stream', or 'pulse'",
               c);
-
+      }
       cava_source = &optarg[method_len];
       break;
 
     case 'D':
       print_status_or_exit(read_int(optarg, &spi_dc_gpio), c);
-      if (!isdigit(optarg[0]) || reset_gpio < 0 || reset_gpio > 99)
+      if (!isdigit(optarg[0]) || spi_dc_gpio < 0 || spi_dc_gpio > 99)
         error("probably invalid (not integer in range 0 - 99), specify the\n"
               "GPIO number of the pin that SPI DC is connected to",
               c);
@@ -366,13 +375,16 @@ void OledOpts::process_command_line(int argc, char **argv)
       else if (read_double(optarg, &invert)) {
         if (invert <= 0)
           error("number of hours for period must be positive number", c);
-      }
-      else
+      } else
         error("invalid value, should be n, i or a positive number", c);
       break;
 
     case 'k':
       cava_prog_name = "/usr/bin/cava";
+      break;
+
+    case 'l':
+      logo = true;
       break;
 
     case 'o':
@@ -433,16 +445,12 @@ void OledOpts::process_command_line(int argc, char **argv)
       break;
 
     case 'v':
-      fprintf(stdout, (PROG_NAME + " " + VERSION + "\n").c_str());
+      fprintf(stdout, "%s %s\n", PROG_NAME.c_str(), VERSION.c_str());
       exit(0);
       break;
 
     case 'X':
       spectrum = false;
-      break;
-
-    case 'x':
-      logo = true;
       break;
 
     case 'z':
@@ -470,16 +478,14 @@ void OledOpts::process_command_line(int argc, char **argv)
 }
 
 const string CAVA_CONFIG_PATH = "/tmp/mpd_oled.conf";
-
-string print_config_file(int bars, int framerate, string cava_method,
-                         string cava_source, string fifo_path_cava_out)
+string print_config_file(int bars, int framerate, const string &cava_method,
+                         const string &cava_source, const string &fifo_path_cava_out)
 {
   FILE *ofile = fopen(CAVA_CONFIG_PATH.c_str(), "w");
-  if (ofile == NULL)
+  if (ofile == nullptr)
     return "";
 
-  fprintf(ofile, R"(
-[general]
+  fprintf(ofile, R"([general]
 framerate = %d
 bars = %d
 
@@ -494,37 +500,30 @@ channels = mono
 raw_target = %s
 bit_format = 8bit
 )",
-    framerate,
-    bars,
-    cava_method.c_str(),
-    cava_source.c_str(),
-    fifo_path_cava_out.c_str()
-  );
+          framerate, bars, cava_method.c_str(),
+          cava_source.c_str(), fifo_path_cava_out.c_str());
   fclose(ofile);
   return CAVA_CONFIG_PATH;
 }
 
 const string CAVA_FIFO_PATH = "/tmp/cava_fifo";
-
 Status start_cava(CavaContext &ctx, const OledOpts &opts)
 {
   ctx.fifo_path = CAVA_FIFO_PATH;
-
   struct stat st;
   if (stat(ctx.fifo_path.c_str(), &st) != 0) {
     if (mkfifo(ctx.fifo_path.c_str(), 0666) == -1) {
       opts.error("could not create cava output FIFO for writing: " + string(strerror(errno)));
       return Status::error("FIFO initialization failed");
     }
-  }
-  else if (!S_ISFIFO(st.st_mode)) {
+  } else if (!S_ISFIFO(st.st_mode)) {
     opts.error(ctx.fifo_path + " exists and is not a FIFO");
     return Status::error("FIFO initialization failed");
   }
 
   ctx.config_path = print_config_file(opts.bars, opts.framerate, opts.cava_method,
-                                       opts.cava_source, ctx.fifo_path);
-  if (ctx.config_path == "") {
+                                      opts.cava_source, ctx.fifo_path);
+  if (ctx.config_path.empty()) {
     opts.error("could not create cava config file: " + string(strerror(errno)));
     return Status::error("Configuration creation failed");
   }
@@ -533,12 +532,11 @@ Status start_cava(CavaContext &ctx, const OledOpts &opts)
   if (ctx.pid < 0) {
     opts.error("could not fork process to spawn cava execution context: " + string(strerror(errno)));
     return Status::error("Fork subprocessing failed");
-  }
-  else if (ctx.pid == 0) {
-    char* args[] = {
-        const_cast<char*>(opts.cava_prog_name.c_str()),
-        const_cast<char*>("-p"),
-        const_cast<char*>(ctx.config_path.c_str()),
+  } else if (ctx.pid == 0) {
+    char *args[] = {
+        const_cast<char *>(opts.cava_prog_name.c_str()),
+        const_cast<char *>("-p"),
+        const_cast<char *>(ctx.config_path.c_str()),
         nullptr
     };
     execvp(args[0], args);
@@ -546,8 +544,10 @@ Status start_cava(CavaContext &ctx, const OledOpts &opts)
   }
 
   ctx.fifo_file = fopen(ctx.fifo_path.c_str(), "rb");
-  if (ctx.fifo_file == NULL) {
+  if (ctx.fifo_file == nullptr) {
     kill(ctx.pid, SIGKILL);
+    waitpid(ctx.pid, nullptr, 0);
+    ctx.pid = -1;
     opts.error("could not open cava output FIFO for reading");
     return Status::error("Reader channel connection failed");
   }
@@ -555,81 +555,68 @@ Status start_cava(CavaContext &ctx, const OledOpts &opts)
   return Status::ok();
 }
 
-void draw_clock(ArduiPi_OLED &display, const display_info &disp_info)
+void draw_clock(ArduiPi_OLED &oled_disp, const display_info &disp_info)
 {
-  display.clearDisplay();
+  oled_disp.clearDisplay();
   const int W = 6;
-  draw_text(display, 22, 0, 16, disp_info.conn.get_ip_addr());
-  draw_connection(display, 128 - 2 * W, 0, disp_info.conn);
-  draw_time(display, 4, 16, 4, disp_info.clock_format);
-  draw_date(display, 32, 56, 1, disp_info.date_format);
+  draw_text(oled_disp, 22, 0, 16, disp_info.conn.get_ip_addr());
+  draw_connection(oled_disp, 128 - 2 * W, 0, disp_info.conn);
+  draw_time(oled_disp, 4, 16, 4, disp_info.clock_format);
+  draw_date(oled_disp, 32, 56, 1, disp_info.date_format);
 }
 
-void draw_spect_display(ArduiPi_OLED &display, const display_info &disp_info)
+void draw_spect_display(ArduiPi_OLED &oled_disp, const display_info &disp_info)
 {
   const int H = 8;
   const int W = 6;
-  draw_spectrum(display, 0, 0, SPECT_WIDTH, 32, disp_info.spect);
-  draw_connection(display, 128 - 2 * W, 0, disp_info.conn);
-  draw_triangle_slider(display, 128 - 5 * W, 1, 11, 6,
+  draw_spectrum(oled_disp, 0, 0, SPECT_WIDTH, 32, disp_info.spect);
+  draw_connection(oled_disp, 128 - 2 * W, 0, disp_info.conn);
+  draw_triangle_slider(oled_disp, 128 - 5 * W, 1, 11, 6,
                        disp_info.status.get_volume());
   if (disp_info.status.get_kbitrate() > 0)
-    draw_text(display, 128 - 10 * W, 0, 4, disp_info.status.get_kbitrate_str());
+    draw_text(oled_disp, 128 - 10 * W, 0, 4, disp_info.status.get_kbitrate_str());
 
   int clock_offset = (disp_info.clock_format < 2) ? 0 : -2;
-  draw_time(display, 128 - 10 * W + clock_offset, 2 * H, 2,
+  draw_time(oled_disp, 128 - 10 * W + clock_offset, 2 * H, 2,
             disp_info.clock_format);
 
   vector<double> scroll_origin(disp_info.scroll.begin() + 2,
                                disp_info.scroll.begin() + 4);
-  draw_text_scroll(display, 0, 4 * H + 4, 20, disp_info.status.get_origin(),
+  draw_text_scroll(oled_disp, 0, 4 * H + 4, 20, disp_info.status.get_origin(),
                    scroll_origin, disp_info.text_change.secs());
 
   vector<double> scroll_title(disp_info.scroll.begin(),
                               disp_info.scroll.begin() + 2);
-  draw_text_scroll(display, 0, 6 * H, 20, disp_info.status.get_title(),
+  draw_text_scroll(oled_disp, 0, 6 * H, 20, disp_info.status.get_title(),
                    scroll_title, disp_info.text_change.secs());
 
-  draw_solid_slider(display, 0, 7 * H + 6, 128, 2,
+  draw_solid_slider(oled_disp, 0, 7 * H + 6, 128, 2,
                     100 * disp_info.status.get_progress());
 }
 
-// Combined "display all data" view: clock while stopped/paused, otherwise
-// the spectrum bars plus track title/artist, connection icon, volume slider,
-// bitrate and clock. Only ever reached in -X ("display all data") mode --
-// see draw_frame() below.
-void draw_display(ArduiPi_OLED &display, const display_info &disp_info)
+void draw_display(ArduiPi_OLED &oled_disp, const display_info &disp_info)
 {
   mpd_state state = disp_info.status.get_state();
   if (state == MPD_STATE_UNKNOWN || state == MPD_STATE_STOP ||
       (state == MPD_STATE_PAUSE && disp_info.pause_screen == 's'))
-    draw_clock(display, disp_info);
+    draw_clock(oled_disp, disp_info);
   else
-    draw_spect_display(display, disp_info);
+    draw_spect_display(oled_disp, disp_info);
 }
 
-// Single, explicit entry point for what gets put on the OLED each frame.
-//
-//   spectrum_only == true  (default, "spectrum only"): draw nothing but the
-//   full-screen spectrum bars. No clock, no track title/artist, no
-//   connection icon, no volume slider, no bitrate -- regardless of MPD's
-//   play/pause/stop state.
-//
-//   spectrum_only == false (set via -X, "display all data"): draw the
-//   richer combined view via draw_display().
-void draw_frame(ArduiPi_OLED &display, const display_info &disp_info, bool spectrum_only)
+void draw_frame(ArduiPi_OLED &oled_disp, const display_info &disp_info, bool spectrum_only)
 {
   if (spectrum_only)
-    draw_spectrum(display, 0, 0, 128, 64, disp_info.spect);
+    draw_spectrum(oled_disp, 0, 0, 128, 64, disp_info.spect);
   else
-    draw_display(display, disp_info);
+    draw_display(oled_disp, disp_info);
 }
 
 void *update_info(void *data)
 {
-  const float delay_secs = 0.3;
-  display_info *disp_info_orig = (display_info *)data;
-  while (true) {
+  const useconds_t delay_usec = 300000; // 0.3s
+  display_info *disp_info_orig = static_cast<display_info *>(data);
+  while (g_running) {
     pthread_mutex_lock(&disp_info_lock);
     display_info disp_info = *disp_info_orig;
     pthread_mutex_unlock(&disp_info_lock);
@@ -641,21 +628,23 @@ void *update_info(void *data)
     disp_info_orig->update_from(disp_info);
     pthread_mutex_unlock(&disp_info_lock);
 
-    usleep(delay_secs * 1000000);
+    usleep(delay_usec);
   }
   return nullptr;
 }
 
 bool get_invert(double period)
 {
-  return (period > 0) ? (fmod(time(0) / 3600.0, 2 * period) > period) : period;
+  return (period > 0) ? (fmod(time(nullptr) / 3600.0, 2 * period) > period) : period;
 }
 
-int start_idle_loop(ArduiPi_OLED &display, const OledOpts &opts)
+int start_idle_loop(ArduiPi_OLED &oled_disp, const OledOpts &opts)
 {
-  const double update_sec = 1 / (0.9 * opts.framerate);
-  const long select_usec = update_sec * 1100000;
+  const double update_sec = 1.0 / (0.9 * opts.framerate);
+  const long select_usec = static_cast<long>(update_sec * 1100000);
   Timer timer;
+  Timer sleep_timer;
+  sleep_timer.set_timer(IDLE_SLEEP_SEC);
 
   display_info disp_info;
   disp_info.scroll = opts.scroll;
@@ -665,16 +654,23 @@ int start_idle_loop(ArduiPi_OLED &display, const OledOpts &opts)
   disp_info.spect.init(opts.bars, opts.gap);
   disp_info.status.init();
 
-  // The mutex must be fully initialized *before* the thread that will lock
-  // it is created -- otherwise update_info() can start running and call
-  // pthread_mutex_lock() on a mutex that hasn't been constructed yet.
-  if (pthread_mutex_init(&disp_info_lock, NULL) != 0) {
+  // 1. Draw the logo ONCE on start if not playing
+  bool initial_logo_drawn = false;
+  bool is_sleeping = false;
+  if (disp_info.status.get_state() != MPD_STATE_PLAY) {
+    oled_disp.clearDisplay();
+    draw_logo(oled_disp);
+    oled_disp.display();
+    initial_logo_drawn = true;
+  }
+
+  if (pthread_mutex_init(&disp_info_lock, nullptr) != 0) {
     fprintf(stderr, "error: could not create pthread mutex\n");
     return 2;
   }
 
   pthread_t update_info_thread;
-  if (pthread_create(&update_info_thread, NULL, update_info, (void *)(&disp_info))) {
+  if (pthread_create(&update_info_thread, nullptr, update_info, static_cast<void *>(&disp_info)) != 0) {
     fprintf(stderr, "error: could not create pthread\n");
     return 1;
   }
@@ -682,60 +678,86 @@ int start_idle_loop(ArduiPi_OLED &display, const OledOpts &opts)
   int fifo_fd = -1;
   int zero_read_cnt = 0;
 
-  while (true) {
+  while (g_running) {
     int num_bars_read = 0;
-    if (fifo_fd >= 0) {
+    if (fifo_fd >= 0 && fifo_fd < FD_SETSIZE) {
       fd_set set;
       FD_ZERO(&set);
       FD_SET(fifo_fd, &set);
-
       struct timeval timeout;
       timeout.tv_sec = 0;
       timeout.tv_usec = select_usec;
 
-      if (select(FD_SETSIZE, &set, NULL, NULL, &timeout) > 0) {
+      if (select(fifo_fd + 1, &set, nullptr, nullptr, &timeout) > 0) {
         do {
           num_bars_read = fread(&disp_info.spect.heights[0], sizeof(unsigned char),
                                 disp_info.spect.heights.size(), g_cava.fifo_file);
-
           FD_ZERO(&set);
           FD_SET(fifo_fd, &set);
           timeout.tv_sec = 0;
           timeout.tv_usec = 0;
-        } while (select(FD_SETSIZE, &set, NULL, NULL, &timeout) > 0);
+        } while (g_running && select(fifo_fd + 1, &set, nullptr, nullptr, &timeout) > 0);
       }
     }
+
+    if (!g_running)
+      break;
+
+    pthread_mutex_lock(&disp_info_lock);
+    mpd_state current_state = disp_info.status.get_state();
+    pthread_mutex_unlock(&disp_info_lock);
 
     if (num_bars_read == 0)
       zero_read_cnt++;
     else
       zero_read_cnt = 0;
 
-    if (zero_read_cnt > 1 || disp_info.status.get_state() != MPD_STATE_PLAY) {
+    if (zero_read_cnt > 1 || current_state != MPD_STATE_PLAY) {
       std::fill(disp_info.spect.heights.begin(), disp_info.spect.heights.end(), 0);
-      usleep(0.1 * 1000000);
+      usleep(100000); // 0.1s
     }
 
-    if (timer.finished() || num_bars_read) {
-      display.clearDisplay();
-      pthread_mutex_lock(&disp_info_lock);
-      display.invertDisplay(get_invert(opts.invert));
-      draw_frame(display, disp_info, opts.spectrum);
-      pthread_mutex_unlock(&disp_info_lock);
-      display.display();
+    // Reset the 60s sleep timer whenever music is actively playing
+    if (current_state == MPD_STATE_PLAY) {
+      sleep_timer.set_timer(IDLE_SLEEP_SEC);
+      is_sleeping = false;
+      initial_logo_drawn = false;
+    }
+
+    // 2. Normal rendering loop with 60s idle sleep
+    if (timer.finished() || num_bars_read > 0) {
+      if (current_state != MPD_STATE_PLAY && sleep_timer.finished()) {
+        // Not playing for 60 seconds -> clear screen (sleep) once
+        if (!is_sleeping) {
+          oled_disp.invertDisplay(false);
+          oled_disp.clearDisplay();
+          oled_disp.display();
+          is_sleeping = true;
+          initial_logo_drawn = false;
+        }
+      } else if (initial_logo_drawn && current_state != MPD_STATE_PLAY) {
+        // Keep the initial startup logo visible during the first 60s if not playing
+      } else {
+        oled_disp.clearDisplay();
+        pthread_mutex_lock(&disp_info_lock);
+        oled_disp.invertDisplay(get_invert(opts.invert));
+        draw_frame(oled_disp, disp_info, opts.spectrum);
+        pthread_mutex_unlock(&disp_info_lock);
+        oled_disp.display();
+      }
     }
 
     if (timer.finished()) {
-      display.reset_offset();
-      if (disp_info.status.get_state() == MPD_STATE_PLAY && fifo_fd < 0) {
+      oled_disp.reset_offset();
+      if (current_state == MPD_STATE_PLAY && fifo_fd < 0) {
         opts.print_status_or_exit(start_cava(g_cava, opts));
         fifo_fd = fileno(g_cava.fifo_file);
       }
-
       timer.set_timer(update_sec);
     }
   }
 
+  pthread_join(update_info_thread, nullptr);
   return 0;
 }
 
@@ -744,7 +766,6 @@ int main(int argc, char **argv)
   setlocale(LC_CTYPE, "C.UTF-8");
   OledOpts opts;
   opts.process_command_line(argc, argv);
-
   g_display_ptr = &display;
 
   if (!init_display(display, opts.oled, opts.i2c_addr, opts.i2c_bus,
@@ -752,23 +773,27 @@ int main(int argc, char **argv)
                     opts.rotate180))
     opts.error("could not initialise OLED");
 
-  display.clearDisplay();
-  draw_logo(display);
-  display.display();
-  
-  if ( opts.logo ) exit(0);
+  if (opts.logo) {
+    display.clearDisplay();
+    draw_logo(display);
+    display.display();
+    display.close();
+    g_display_ptr = nullptr;
+    return 0;
+  }
 
-  if ( opts.sleep ) {
+  if (opts.sleep) {
     display.clearDisplay();
     display.display();
-    exit(0);
+    display.close();
+    g_display_ptr = nullptr;
+    return 0;
   }
 
   init_signals();
   atexit(cleanup);
 
   int loop_ret = start_idle_loop(display, opts);
-
   if (loop_ret != 0)
     exit(EXIT_FAILURE);
 
