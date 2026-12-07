@@ -48,7 +48,7 @@
 using std::string;
 using std::vector;
 
-const string VERSION = "0.03";
+const string VERSION = "0.04";
 const string PROG_NAME = "mpd_oled";
 const int SPECT_WIDTH = 64;
 
@@ -112,6 +112,7 @@ void cleanup(void)
   if (g_display_ptr != nullptr) {
     g_display_ptr->invertDisplay(false);
     g_display_ptr->clearDisplay();
+    draw_logo(*g_display_ptr);
     g_display_ptr->display();
     g_display_ptr->close();
   }
@@ -751,12 +752,11 @@ int main(int argc, char **argv)
                     opts.rotate180))
     opts.error("could not initialise OLED");
 
-  if ( opts.logo ) {
-    display.clearDisplay();
-    draw_logo(display);
-    display.display();
-    exit(0);
-  }
+  display.clearDisplay();
+  draw_logo(display);
+  display.display();
+  
+  if ( opts.logo ) exit(0);
 
   if ( opts.sleep ) {
     display.clearDisplay();
