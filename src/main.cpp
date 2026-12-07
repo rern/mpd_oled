@@ -600,11 +600,16 @@ void draw_display(ArduiPi_OLED &oled_disp, const display_info &disp_info)
 
 void draw_frame(ArduiPi_OLED &oled_disp, const display_info &disp_info, bool spectrum_only)
 {
-    if (spectrum_only)
-        draw_spectrum(oled_disp, 0, 0, 128, 64, disp_info.spect);
-    else
+    if (spectrum_only) {
+        if (disp_info.status.get_state() != MPD_STATE_PLAY)
+            oled_disp.clearDisplay();
+        else
+            draw_spectrum(oled_disp, 0, 0, 128, 64, disp_info.spect);
+    } else {
         draw_display(oled_disp, disp_info);
+    }
 }
+
 
 void *update_info(void *data)
 {
@@ -648,10 +653,12 @@ int start_idle_loop(ArduiPi_OLED &oled_disp, const OledOpts &opts)
     disp_info.spect.init(opts.bars, opts.gap);
     disp_info.status.init();
 
-    // 1. Draw the logo ONCE on start if not playing
+    // 1. Draw the startup logo ONCE on start if not playing
     bool initial_logo_drawn = false;
     bool is_sleeping = false;
-    if (disp_info.status.get_state() != MPD_STATE_PLAY) {
+    mpd_state prev_state = disp_info.status.get_state();
+
+    if (prev_state != MPD_STATE_PLAY) {
         oled_disp.clearDisplay();
         draw_logo(oled_disp);
         oled_disp.display();
@@ -685,7 +692,7 @@ int start_idle_loop(ArduiPi_OLED &oled_disp, const OledOpts &opts)
             if (select(fifo_fd + 1, &set, nullptr, nullptr, &timeout) > 0) {
                 do {
                     num_bars_read = fread(&disp_info.spect.heights[0], sizeof(unsigned char),
-                                                                disp_info.spect.heights.size(), g_cava.fifo_file);
+                                          disp_info.spect.heights.size(), g_cava.fifo_file);
                     FD_ZERO(&set);
                     FD_SET(fifo_fd, &set);
                     timeout.tv_sec = 0;
@@ -701,6 +708,29 @@ int start_idle_loop(ArduiPi_OLED &oled_disp, const OledOpts &opts)
         mpd_state current_state = disp_info.status.get_state();
         pthread_mutex_unlock(&disp_info_lock);
 
+        // Track state transitions
+        if (current_state == MPD_STATE_PLAY) {
+            if (is_sleeping || initial_logo_drawn) {
+                is_sleeping = false;
+                initial_logo_drawn = false;
+            }
+            sleep_timer.set_timer(IDLE_SLEEP_SEC);
+        } else if (prev_state == MPD_STATE_PLAY && current_state != MPD_STATE_PLAY) {
+            // PLAYBACK JUST STOPPED:
+            // In spectrum-only mode, sleep/clear immediately (no 60s wait)
+            if (opts.spectrum) {
+                oled_disp.invertDisplay(false);
+                oled_disp.clearDisplay();
+                oled_disp.display();
+                is_sleeping = true;
+            } else {
+                // In all-data (-X) mode, begin 60-second countdown with clock showing
+                sleep_timer.set_timer(IDLE_SLEEP_SEC);
+                is_sleeping = false;
+            }
+        }
+        prev_state = current_state;
+
         if (num_bars_read == 0)
             zero_read_cnt++;
         else
@@ -711,27 +741,48 @@ int start_idle_loop(ArduiPi_OLED &oled_disp, const OledOpts &opts)
             usleep(100000); // 0.1s
         }
 
-        // Reset the 60s sleep timer whenever music is actively playing
-        if (current_state == MPD_STATE_PLAY) {
-            sleep_timer.set_timer(IDLE_SLEEP_SEC);
-            is_sleeping = false;
-            initial_logo_drawn = false;
-        }
-
-        // 2. Normal rendering loop with 60s idle sleep
+        // 2. Rendering loop
         if (timer.finished() || num_bars_read > 0) {
-            if (current_state != MPD_STATE_PLAY && sleep_timer.finished()) {
-                // Not playing for 60 seconds -> clear screen (sleep) once
-                if (!is_sleeping) {
+            if (initial_logo_drawn && current_state != MPD_STATE_PLAY) {
+                // Handle the initial boot logo 60s timeout
+                if (sleep_timer.finished()) {
                     oled_disp.invertDisplay(false);
                     oled_disp.clearDisplay();
                     oled_disp.display();
                     is_sleeping = true;
                     initial_logo_drawn = false;
                 }
-            } else if (initial_logo_drawn && current_state != MPD_STATE_PLAY) {
-                // Keep the initial startup logo visible during the first 60s if not playing
+                // While within the first 60s, keep initial logo on screen
+            } else if (current_state != MPD_STATE_PLAY) {
+                // After initial logo phase has finished:
+                if (opts.spectrum) {
+                    // Spectrum-only mode: Keep screen blank while stopped
+                    if (!is_sleeping) {
+                        oled_disp.invertDisplay(false);
+                        oled_disp.clearDisplay();
+                        oled_disp.display();
+                        is_sleeping = true;
+                    }
+                } else {
+                    // All-data mode (-X): Show clock until 60s idle timeout expires
+                    if (sleep_timer.finished()) {
+                        if (!is_sleeping) {
+                            oled_disp.invertDisplay(false);
+                            oled_disp.clearDisplay();
+                            oled_disp.display();
+                            is_sleeping = true;
+                        }
+                    } else if (!is_sleeping) {
+                        oled_disp.clearDisplay();
+                        pthread_mutex_lock(&disp_info_lock);
+                        oled_disp.invertDisplay(get_invert(opts.invert));
+                        draw_frame(oled_disp, disp_info, opts.spectrum);
+                        pthread_mutex_unlock(&disp_info_lock);
+                        oled_disp.display();
+                    }
+                }
             } else {
+                // Currently playing: Render spectrum/track frames normally
                 oled_disp.clearDisplay();
                 pthread_mutex_lock(&disp_info_lock);
                 oled_disp.invertDisplay(get_invert(opts.invert));
